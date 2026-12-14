@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below and cite the companion papers listed in the README."
+title: "Kentucky Mesonet machine-learning analysis: gridded analysis, calibrated uncertainty, and gap filling"
+type: software
+authors:
+  - family-names: Rappin
+    given-names: Eric
+    affiliation: "Western Kentucky University"
+    # orcid: "https://orcid.org/0000-0002-8966-7076"
+version: "1.0.0"
+date-released: "2026-12-14"
+license: MIT
+repository-code: "https://github.com/erappin/kentucky-mesonet-ml-analysis"
+abstract: >-
+  Python code behind two companion manuscripts on Kentucky Mesonet observations
+  submitted to the Journal of Applied Meteorology and Climatology. Part A builds a
+  near-real-time gridded analysis with a stacked ensemble of a gradient-boosted tree
+  and a conditional attention U-Net under drifting HRRR bias. Part B adds calibrated
+  predictive distributions from diffusion and flow-matching models, length-aware gap
+  filling, and a GOES ABI shortwave proxy.
+keywords:
+  - Kentucky Mesonet
+  - spatial interpolation
+  - machine learning
+  - diffusion models
+  - flow matching
+  - conformal prediction
+  - gap filling
+  - HRRR
+  - GOES
