@@ -1,0 +1,42 @@
+# ===========================================================================
+#  Path configuration
+# ===========================================================================
+#  Edit ONLY this file to relocate the project on a different machine. The
+#  main config.yaml references these paths via ${paths.<key>} so nothing else
+#  needs to change.
+#
+#  All paths may be absolute or relative to the repository root.
+# ===========================================================================
+
+paths:
+  # ---------- Inputs ------------------------------------------------------- #
+  mesonet_csv_dir: ./KYmesDATA_2020_2025
+  station_metadata_csv: ./KYmesDATA_2021_2025/KYMN_Fall2025_Sites.csv
+
+  # Satellite / reanalysis cache roots (created on first run).
+  goes_dir:      ${paths.cache_root}/goes
+  imerg_dir:     ${paths.cache_root}/imerg
+  modis_dir:     ${paths.cache_root}/modis
+  viirs_dir:     ${paths.cache_root}/viirs
+  sentinel2_dir: ${paths.cache_root}/sentinel2
+  hrrr_dir:      ${paths.cache_root}/hrrr
+  mrms_dir:      ${paths.cache_root}/mrms
+  smap_dir:      ${paths.cache_root}/smap
+
+  # Static layers (downloaded once).
+  dem_path:  ${paths.static_root}/srtm_1arcsec_ky.tif
+  nlcd_path: ${paths.static_root}/nlcd_2021_ky.tif
+
+  # ---------- Working roots ------------------------------------------------ #
+  repo_root:    .
+  cache_root:   ./data/cache
+  static_root:  ./data/static
+  checkpoints:  ./checkpoints
+  station_cache: ./data/cache/stations.parquet
+  feature_cache: ./data/cache/features
+  log_dir:       ./logs
+  mlflow_uri:    file:./mlruns
+
+  # ---------- Outputs ------------------------------------------------------ #
+  output_zarr:   ./outputs/ky_mesonet_500m_1h.zarr
+  report_dir:    ./outputs/reports

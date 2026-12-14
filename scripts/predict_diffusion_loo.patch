@@ -1,0 +1,302 @@
+--- /mnt/user-data/uploads/predict_diffusion_loo.py	2026-07-18 14:07:36.364748000 +0000
++++ predict_diffusion_loo.py	2026-07-31 18:57:42.355353883 +0000
+@@ -45,6 +45,7 @@
+ import os
+ import sys
+ import time
++import datetime as _dt
+ from pathlib import Path
+ 
+ import numpy as np
+@@ -120,7 +121,11 @@
+     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+         rank = int(os.environ["RANK"]); world = int(os.environ["WORLD_SIZE"])
+         local = int(os.environ.get("LOCAL_RANK", rank))
+-        dist.init_process_group("nccl", rank=rank, world_size=world)
++        dist.init_process_group("nccl", rank=rank, world_size=world,
++                                timeout=_dt.timedelta(hours=12))
++        # 12 h: ranks only synchronize at the FINAL all_gather, and finish times
++        # differ (uneven hour counts; resume can widen the gap arbitrarily). The
++        # NCCL default of 10 minutes kills the first-arriving rank at the gather.
+         torch.cuda.set_device(local)
+         return rank, world, local
+     return 0, 1, 0
+@@ -229,6 +234,20 @@
+                     help="override EDMConfig.n_sampling_steps (0 = use checkpoint/default); "
+                          "realtime dial, e.g. 18-24")
+     ap.add_argument("--tag", default="final3yr")
++    ap.add_argument("--sampler", default="edm", choices=["edm", "flow"],
++                    help="generative member to sample: 'edm' (diffusion, Heun) or "
++                         "'flow' (flow matching, ODE). Loads flow_{var}_{tag}.pt "
++                         "and interprets --n-steps as ODE steps when 'flow'.")
++    ap.add_argument("--ode-solver", default="", choices=["", "euler", "heun"],
++                    help="flow-matching ODE solver override (default: checkpoint/euler)")
++    ap.add_argument("--save-members", default="",
++                    help="Part B: path template for per-member LOO samples, e.g. "
++                         "'outputs/loo_members/{var}_{year}_members_rank{rank}.parquet'. "
++                         "Each rank writes its OWN file (hours/stations are rank-"
++                         "disjoint, so no merge is needed; eval_distributions.py "
++                         "accepts globs). Empty (default) = off; the point path is "
++                         "untouched. Members are written even under --smoke so the "
++                         "smoke parquet can gate eval_distributions.py.")
+     ap.add_argument("--seed", type=int, default=0)
+     ap.add_argument("--smoke", action="store_true",
+                     help="evaluate only a few hours, print latency + range check, no parquet write")
+@@ -245,10 +264,14 @@
+         log.info("If you hit `unexpected keyword argument 't'`, apply the diffusion_cuda fix.")
+         log.info("=" * 70)
+ 
+-    # ---- load checkpoint ----
+-    ckpt_path = CKPT_DIR / f"diffusion_{args.variable}_{args.tag}.pt"
++    # ---- load checkpoint (sampler-aware: EDM diffusion or flow matching) ----
++    if args.sampler == "flow":
++        ckpt_path = CKPT_DIR / f"flow_{args.variable}_{args.tag}.pt"
++    else:
++        ckpt_path = CKPT_DIR / f"diffusion_{args.variable}_{args.tag}.pt"
+     if not ckpt_path.exists():
+-        log.error("missing checkpoint %s -- train the diffusion member first.", ckpt_path)
++        log.error("missing checkpoint %s -- train the %s member first.",
++                  ckpt_path, args.sampler)
+         sys.exit(2)
+     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+     # The trainer saved vars(dcfg), which can carry an extra 'out_channels' key
+@@ -273,13 +296,30 @@
+     # samples the residual (truth - IDW), so we ADD IDW back at the held-out cell.
+     target_mode = ck.get("target", "idw")
+ 
+-    edm_cfg = EDMConfig(**ck["edm"]) if "edm" in ck else EDMConfig()
+-    if args.n_steps > 0:
+-        edm_cfg.n_sampling_steps = args.n_steps
+-    sampler = HeunSamplerCUDA(model, edm_cfg, device, precision="bf16")
+-    if rank == 0:
+-        log.info("loaded %s | target=%s n_sampling_steps=%d n_ensemble=%d",
+-                 ckpt_path.name, target_mode, edm_cfg.n_sampling_steps, args.n_ensemble)
++    if args.sampler == "flow":
++        from src.models.flow_matching import FMConfig
++        fm_cfg = FMConfig(**ck["fm"]) if "fm" in ck else FMConfig()
++        if args.n_steps > 0:
++            fm_cfg.n_ode_steps = args.n_steps
++        if args.ode_solver:
++            fm_cfg.solver = args.ode_solver
++        edm_cfg = None
++        samp_dtype = torch.bfloat16
++        if rank == 0:
++            log.info("loaded %s | target=%s sampler=flow n_ode_steps=%d solver=%s "
++                     "n_ensemble=%d", ckpt_path.name, target_mode,
++                     fm_cfg.n_ode_steps, fm_cfg.solver, args.n_ensemble)
++    else:
++        fm_cfg = None
++        edm_cfg = EDMConfig(**ck["edm"]) if "edm" in ck else EDMConfig()
++        if args.n_steps > 0:
++            edm_cfg.n_sampling_steps = args.n_steps
++        sampler = HeunSamplerCUDA(model, edm_cfg, device, precision="bf16")
++        samp_dtype = sampler.dtype
++        if rank == 0:
++            log.info("loaded %s | target=%s sampler=edm n_sampling_steps=%d n_ensemble=%d",
++                     ckpt_path.name, target_mode, edm_cfg.n_sampling_steps,
++                     args.n_ensemble)
+ 
+     # ---- dataset for the eval year (share train norm from the checkpoint) ----
+     grid = GridSpec()
+@@ -304,6 +344,54 @@
+                  y, len(all_times), args.stride, len(my_times),
+                  " [SMOKE]" if args.smoke else "")
+ 
++    # ---- Part B: per-member sample retention (--save-members) ----
++    member_rows = []           # (station_id, time_ns, member, value, obs, idw)
++    member_path = None
++    member_prev = None         # rows recovered from a previous checkpoint
++    done_hours = set()         # int64 ns keys of hours already complete on this rank
++    if args.save_members:
++        member_path = Path(args.save_members.format(
++            var=args.variable, year=args.year, rank=rank, sampler=args.sampler))
++        member_path.parent.mkdir(parents=True, exist_ok=True)
++        if member_path.exists() and member_path.stat().st_size > 0:
++            # RESUME: checkpoints flush only at complete-hour boundaries, so
++            # every hour present in the file is fully processed for this rank's
++            # station shard. Skip those hours; keep their rows for the final file.
++            member_prev = pl.read_parquet(str(member_path))
++            prev_ns = member_prev["valid_time"].to_numpy().astype("datetime64[ns]")
++            done_hours = set(np.unique(prev_ns).astype("int64").tolist())
++            log.warning("members: RESUME from %s: %d rows / %d complete hours "
++                        "will be skipped, not recomputed. NOTE: this run's point "
++                        "metrics and preds parquet cover only the newly processed "
++                        "hours.", member_path, member_prev.height, len(done_hours))
++        if rank == 0:
++            log.info("SAVE-MEMBERS on: per-member samples -> %s (per-rank files)",
++                     args.save_members)
++
++    def flush_members():
++        """Atomic full rewrite of this rank's member parquet (tmp + os.replace).
++        Called periodically and at the end; a killed run keeps the last flush.
++        Buffer stays in memory (a dense year x 16 members is only ~6M rows)."""
++        if member_path is None or not member_rows:
++            return
++        t_ns = np.array([r[1] for r in member_rows], dtype="datetime64[ns]")
++        mdf = pl.DataFrame({
++            "station":    [r[0] for r in member_rows],
++            "valid_time": pl.Series("valid_time", t_ns).cast(pl.Datetime("ns"),
++                                                             strict=False),
++            "member":     pl.Series([r[2] for r in member_rows], dtype=pl.Int16),
++            "value":      pl.Series([r[3] for r in member_rows], dtype=pl.Float32),
++            "obs":        pl.Series([r[4] for r in member_rows], dtype=pl.Float32),
++            "idw":        pl.Series([r[5] for r in member_rows], dtype=pl.Float32),
++        })
++        if member_prev is not None:
++            mdf = pl.concat([member_prev.select(mdf.columns), mdf])
++            mdf = mdf.unique(subset=["station", "valid_time", "member"],
++                             keep="last", maintain_order=True)
++        tmp = member_path.with_suffix(".parquet.tmp")
++        mdf.write_parquet(str(tmp))
++        os.replace(tmp, member_path)
++
+     rows = []
+     echo_pred, echo_idw = [], []   # normalized-space diffusion mean vs IDW, for the echo test
+     echo_pred_raw = []             # echo using UNclipped mean (raw-vs-clipped diagnostic)
+@@ -314,8 +402,12 @@
+     t_sample = 0.0
+     n_sampled = 0
+     NE = args.n_ensemble
++    n_hours_proc = 0
++    t_loop0 = time.time()
+ 
+     for hi, t in enumerate(my_times):
++        if done_hours and int(np.datetime64(t, "ns").astype("int64")) in done_hours:
++            continue   # RESUME: this hour is already complete in the checkpoint
+         tnp = np.datetime64(t, "h")
+         tiles, metas = build_hour_tiles(ds, tnp, args.tile)
+         if not tiles:
+@@ -345,8 +437,13 @@
+         mask_b = torch.stack(mask_list).repeat_interleave(NE, dim=0).to(device)
+ 
+         t0 = time.time()
+-        samp = heun_sample_batched(model, edm_cfg, device, cond_b, ctx_b, mask_b,
+-                                   sampler.dtype, chunk=args.chunk)             # (S*NE,out,H,W)
++        if args.sampler == "flow":
++            from src.models.flow_matching import flow_sample_batched
++            samp = flow_sample_batched(model, fm_cfg, device, cond_b, ctx_b, mask_b,
++                                       samp_dtype, chunk=args.chunk)            # (S*NE,out,H,W)
++        else:
++            samp = heun_sample_batched(model, edm_cfg, device, cond_b, ctx_b, mask_b,
++                                       samp_dtype, chunk=args.chunk)            # (S*NE,out,H,W)
+         if device.type == "cuda":
+             torch.cuda.synchronize(device)
+         t_sample += time.time() - t0
+@@ -376,6 +473,22 @@
+             y_pred = float(ds._denormalize(np.array([field_norm]), lon=lo, lat=la, when=tnp)[0])
+             y_spread = float(ds._denormalize(np.array([field_norm + spread_norm]),
+                                              lon=lo, lat=la, when=tnp)[0] - y_pred)
++            # --- Part B: retain the full member set (--save-members) ---
++            # Denormalize PER MEMBER (not mean-then-perturb); members use cell_use,
++            # matching the point path (so mean(members) == y_pred for affine norms).
++            if member_path is not None:
++                members_norm = (cell_use + idw_norm) if target_mode == "masked_residual" \
++                    else cell_use
++                members_phys = ds._denormalize(
++                    np.asarray(members_norm, dtype=np.float64),
++                    lon=lo, lat=la, when=tnp)
++                idw_phys_m = float(ds._denormalize(np.array([idw_norm]),
++                                                   lon=lo, lat=la, when=tnp)[0])
++                t_ns = tnp.astype("datetime64[ns]")
++                for mk in range(cell_use.size):
++                    member_rows.append((str(sid), t_ns, mk,
++                                        float(members_phys[mk]),
++                                        float(y_true), idw_phys_m))
+             # --- contradiction diagnostic ---
+             # (a) magnitude of the predicted residual (normalized). If ~0 everywhere,
+             #     the model learned to output nothing and field == IDW exactly.
+@@ -391,11 +504,43 @@
+             echo_pred.append(field_norm); echo_idw.append(idw_norm)
+             echo_pred_raw.append(field_raw)   # echo using UNclipped mean
+ 
++        n_hours_proc += 1
++        if member_path is not None and n_hours_proc % 25 == 0:
++            flush_members()   # checkpoint: a killed run keeps everything so far
++        if n_hours_proc == 1 or n_hours_proc % 5 == 0 or n_hours_proc == len(my_times):
++            el = time.time() - t_loop0
++            rate = el / n_hours_proc
++            eta_h = rate * (len(my_times) - n_hours_proc) / 3600.0
++            log.warning("progress[rank%d]: %d/%d hours (%.1f%%) | %.0f s/hour | "
++                        "elapsed %.1f h | ETA %.1f h%s",
++                        rank, n_hours_proc, len(my_times),
++                        100.0 * n_hours_proc / len(my_times), rate,
++                        el / 3600.0, eta_h,
++                        " | members buffered: %d" % len(member_rows)
++                        if member_path is not None else "")
++
+         if args.smoke and hi >= 3:
+             break
+ 
++    # ---- Part B: final member flush (EVERY rank, before the rank!=0 return) ----
++    if member_path is not None:
++        flush_members()
++        log.warning("members: wrote %d rows -> %s%s", len(member_rows), member_path,
++                    " [SMOKE]" if args.smoke else "")
++
+     # ---- gather rows across ranks to rank 0 ----
+-    if world > 1:
++    # MEMBERS MODE: skip the gather entirely. The member parquets are per-rank
++    # files and need no communication; the gather only feeds point-metric
++    # diagnostics already covered by the verdict runs. With no collectives there
++    # is nothing to time out, so a fast rank simply exits while the slow rank
++    # keeps working (observed on this host: GPU1 sustains ~280 s/hour vs GPU0
++    # ~595 s/hour, so rank finish times can differ by many hours, far beyond
++    # any sane collective timeout, especially under resume).
++    if world > 1 and args.save_members:
++        log.warning("members mode: skipping cross-rank gather (no collectives, "
++                    "no timeout risk). Point metrics below cover THIS RANK's "
++                    "hours only; combined preds parquet is not written.")
++    elif world > 1:
+         gathered = [None] * world
+         dist.all_gather_object(gathered, rows)
+         ep = [None] * world; ei = [None] * world; epr = [None] * world
+@@ -493,22 +638,37 @@
+     else:
+         REPORT_DIR.mkdir(parents=True, exist_ok=True)
+         out = REPORT_DIR / f"preds_{args.variable}_{y}-01-01_{y+1}-01-01_diffusion.parquet"
++        if args.save_members:
++            if world > 1:
++                # No gather in members mode, so rows here are rank 0's hours
++                # only; a combined preds parquet would be misleading. Skip it.
++                log.warning("members mode (world=%d): preds parquet not written "
++                            "(rank-local rows only). Member parquets are the "
++                            "product of this run.", world)
++                out = None
++            else:
++                # CLOBBER GUARD: member runs (different stride/sampling) must never
++                # overwrite the original verdict parquet that Stage 0 and the
++                # stacker depend on.
++                out = REPORT_DIR / (f"preds_{args.variable}_{y}-01-01_{y+1}-01-01"
++                                    f"_{args.sampler}_membersrun.parquet")
+         # Build the time column as an explicit ns-typed Series. The rows hold
+         # numpy datetime64[ns]; constructing the Series with an explicit dtype
+         # (instead of cast(Datetime('ns')) after the fact) avoids the us<->ns
+         # mislabel overflow (the year-55969 crash) seen when polars infers us.
+-        times_ns = np.array([r[4] for r in rows], dtype="datetime64[ns]")
+-        time_col = pl.Series("time", times_ns).cast(pl.Datetime("ns"), strict=False)
+-        df = pl.DataFrame({
+-            "station_id": [r[0] for r in rows],
+-            "y_true":     [r[1] for r in rows],
+-            "y_pred":     [r[2] for r in rows],
+-            "elev_m":     [r[3] for r in rows],
+-            "time":       time_col,
+-            "y_spread":   [r[5] for r in rows],
+-        })
+-        df.write_parquet(str(out))
+-        log.info("wrote %s (%d rows)", out.name, df.height)
++        if out is not None:
++            times_ns = np.array([r[4] for r in rows], dtype="datetime64[ns]")
++            time_col = pl.Series("time", times_ns).cast(pl.Datetime("ns"), strict=False)
++            df = pl.DataFrame({
++                "station_id": [r[0] for r in rows],
++                "y_true":     [r[1] for r in rows],
++                "y_pred":     [r[2] for r in rows],
++                "elev_m":     [r[3] for r in rows],
++                "time":       time_col,
++                "y_spread":   [r[5] for r in rows],
++            })
++            df.write_parquet(str(out))
++            log.info("wrote %s (%d rows)", out.name, df.height)
+ 
+     if world > 1:
+         dist.destroy_process_group()

@@ -1,0 +1,36 @@
+# data, model weights and run outputs stay out of the public repository
+data/
+checkpoints/
+outputs/
+logs/
+results_partb/
+figures/
+*.parquet
+*.zarr/
+*.pt
+*.nc
+*.npz
+# Python and editor clutter
+__pycache__/
+*.pyc
+*.bak*
+.ipynb_checkpoints/
+out.txt
+KYmesDATA*/
+*.zip
+*.csv
+*.xlsx
+*.h5
+*.pkl
+*.joblib
+*.tar
+*.gz
+*.tif
+papers/
+*.docx
+*.pdf
+~$*
+models/
+Stage/
+mesonet_macos/
+record

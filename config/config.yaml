@@ -1,0 +1,470 @@
+# =====================================================================
+# Kentucky Mesonet Spatial Interpolation - main config
+# Loaded with Hydra. Everything that controls a run lives here.
+# =====================================================================
+
+# ---- Paths ---------------------------------------------------------0-
+# These defaults can be overridden by editing config/paths.yaml, which
+# is automatically merged on top of this file by scripts/run_pipeline.py.
+paths:
+  # Inputs
+  # config/config.yaml lines 11-12
+  mesonet_csv_dir: ./KYmesDATA_2021_2025/
+  station_metadata_csv: ${paths.mesonet_csv_dir}/KYMN_Fall2025_Sites.csv
+
+  # Working roots
+  cache_root:    ./data/cache
+  static_root:   ./data/static
+  checkpoints:   ./checkpoints
+  log_dir:       ./logs
+  mlflow_uri:    file:./mlruns
+
+  # Caches built during ingest
+  station_cache: ./data/cache/stations.parquet
+  feature_cache: ./data/cache/features
+
+  # Per-source covariate caches (created on first fetch)
+  goes_dir:      ${paths.cache_root}/goes
+  imerg_dir:     ${paths.cache_root}/imerg
+  modis_dir:     ${paths.cache_root}/modis
+  viirs_dir:     ${paths.cache_root}/viirs
+  sentinel2_dir: ${paths.cache_root}/sentinel2
+  hrrr_dir:      ${paths.cache_root}/hrrr
+  mrms_dir:      ${paths.cache_root}/mrms
+  smap_dir:      ${paths.cache_root}/smap
+
+  # Static layers (downloaded once)
+  dem_path:      ${paths.static_root}/srtm_1arcsec_ky.tif
+  nlcd_path:     ${paths.static_root}/nlcd_2021_ky.tif
+
+  # Outputs
+  output_zarr:   ./outputs/ky_mesonet_500m_1h.zarr
+  report_dir:    ./outputs/reports
+
+# ---- Analysis grid --------------------------------------------------
+grid:
+  # Bounds in lat/lon for the Kentucky domain plus ~50 km buffer
+  lon_min: -89.95
+  lon_max: -81.45
+  lat_min:  36.00
+  lat_max:  39.70
+
+  # Projection — matches HRRR LCC so HRRR doesn't need reprojection
+  crs:
+    proj: lcc
+    lat_1: 38.5
+    lat_2: 38.5
+    lat_0: 38.5
+    lon_0: -97.5
+    x_0: 0
+    y_0: 0
+    ellps: WGS84
+    units: m
+
+  # Spatial resolution in meters. Change here to go to 100 m.
+  dx_m: 500
+  resolution_m: 500          # alias kept for backward compatibility
+
+  # Temporal cadence in minutes. Change here to go to 5 min.
+  dt_minutes: 60
+  timestep_min: 60           # alias kept for backward compatibility
+
+  # Zarr chunking on disk
+  chunk_time: 24
+  chunk_y: 512
+  chunk_x: 512
+
+# ---- Time partitioning ----------------------------------------------
+time:
+  train_start: "2021-01-01T00:00:00"
+  train_end:   "2023-12-31T23:00:00"
+  val_start:   "2024-01-01T00:00:00"
+  val_end:     "2024-12-31T23:00:00"
+  test_start:  "2025-01-01T00:00:00"
+  test_end:    "2025-12-31T23:00:00"
+
+# ---- Target variables -----------------------------------------------
+# Each variable carries the metadata needed by the model code:
+#   name           - short canonical name (matches MesonetLoader's SHORT_NAME)
+#   long_name      - human-readable label
+#   unet_channel   - index in U-Net output tensor
+#   diff_channel   - index in diffusion model output tensor
+#   use_diffusion  - whether to run the diffusion ensemble for this variable
+variables:
+  - name: T
+    long_name: air_temperature
+    units: degC
+    range: [-40, 50]
+    transform: zscore
+    loss: mse
+    physics: lapse_rate
+    unet_channel: 0
+    diff_channel: 0
+    use_diffusion: true
+
+  - name: Td
+    long_name: dew_point
+    units: degC
+    range: [-50, 35]
+    transform: zscore
+    loss: mse
+    physics: clamp_le_temperature
+    unet_channel: 1
+    diff_channel: 1
+    use_diffusion: true
+
+  - name: RH
+    long_name: relative_humidity
+    units: percent
+    range: [0, 100]
+    transform: minmax
+    loss: mse
+    physics: bounded_0_100
+    unet_channel: 2
+    diff_channel: 2
+    use_diffusion: false
+
+  - name: P_sta
+    long_name: station_pressure
+    units: hPa
+    range: [850, 1050]
+    transform: zscore
+    loss: mse
+    unet_channel: 3
+    diff_channel: 3
+    use_diffusion: false
+
+  - name: precip
+    long_name: precip_5min
+    units: mm
+    range: [0, 100]
+    transform: log1p_zscore
+    loss: crps_quantile
+    physics: non_negative
+    unet_channel: 4
+    diff_channel: 4
+    use_diffusion: true
+
+  - name: swdn
+    long_name: solar_radiation
+    units: W_m-2
+    range: [0, 1400]
+    transform: clearsky_normalized
+    loss: mse
+    physics: non_negative
+    unet_channel: 5
+    diff_channel: 5
+    use_diffusion: false
+
+  - name: ws10
+    long_name: wind_speed_10m
+    units: m_s-1
+    range: [0, 75]
+    transform: zscore
+    loss: mse
+    physics: non_negative
+    unet_channel: 6
+    diff_channel: 6
+    use_diffusion: true
+
+  - name: wd10
+    long_name: wind_direction_10m
+    units: deg
+    range: [0, 360]
+    transform: vector_uv
+    loss: mse
+    physics: divergence_penalty
+    unet_channel: 7
+    diff_channel: 7
+    use_diffusion: false
+
+  - name: wgust
+    long_name: wind_gust_5min
+    units: m_s-1
+    range: [0, 100]
+    transform: zscore
+    loss: crps_quantile
+    physics: gust_ge_sustained
+    unet_channel: 8
+    diff_channel: 8
+    use_diffusion: true
+
+# ---- Covariates -----------------------------------------------------
+covariates:
+  static:
+    - elevation
+    - slope
+    - aspect_sin
+    - aspect_cos
+    - tpi
+    - twi
+    - skyview
+    - nlcd_onehot
+    - lcmap_onehot
+    - impervious_fraction
+    - canopy_fraction
+    - ndvi_monthly_climatology
+    - ndwi_monthly_climatology
+    - dist_to_water
+    - dist_to_urban
+  dynamic:
+    goes:
+      satellites: [goes16, goes19]
+      channels: ["C02","C07","C08","C09","C10","C13","C14","C15"]
+      products: ["ACMC","DSR"]
+      cadence_min: 10
+    imerg:
+      run: late
+      cadence_min: 30
+    modis:
+      products: ["MOD11A1","MYD11A1","MOD06_L2","MYD06_L2"]
+    viirs:
+      products: ["VNP21","VNP14"]
+    hrrr:
+      cycle: f00
+      fields:
+        - t2m
+        - d2m
+        - sp
+        - u10
+        - v10
+        - tcc
+        - dswrf
+        - q2m
+        - hpbl
+    mrms:
+      products: ["RadarOnly_QPE_01H","GaugeCorr_QPE_01H","Reflectivity_-10C"]
+    smap:
+      product: SPL3SMP_E
+      carry_forward_hours: 48
+
+# ---- Quality control ------------------------------------------------
+qc:
+  step_thresholds:
+    air_temperature: 10.0          # degC per 5 min
+    dew_point: 10.0
+    relative_humidity: 30.0
+    station_pressure: 5.0
+    wind_speed_10m: 20.0
+  persistence_max_steps:
+    air_temperature: 60            # 5-min steps == 5 hours flat-lined
+    dew_point: 60
+    relative_humidity: 60
+    wind_speed_10m: 36
+  buddy_check:
+    n_neighbors: 6
+    n_sigma: 4.0
+
+# ---- Gap filling (imputation) --------------------------------------
+# Station-level gap filler that runs between QC and the spatial pipeline.
+# Imputed values carry an `imp_sigma` and are downweighted by the main
+# pipeline's loss (weight = 1 / (1 + (imp_sigma / sigma_obs)^2)).
+imputation:
+  enabled: true
+  short_max_min: 60                # Type A: shape-preserving (PCHIP)
+  medium_max_min: 1440             # Type B: Kalman smoother (24 hr)
+  # Type C (> 24 hr) handled by CSDI; Type D (sensor-specific) by cross-var regression.
+  n_workers: 8
+  n_csdi_samples: 32               # ensemble draws per long gap
+  n_csdi_steps: 40                 # Heun sampler steps
+  # Per-variable observation noise σ (used in the imputed-value loss weight).
+  sigma_obs:
+    T: 0.3                         # °C
+    Td: 0.5
+    RH: 2.0                        # %
+    P_sta: 0.2                     # hPa
+    precip: 0.1                    # mm
+    swdn: 10.0                     # W m⁻²
+    ws10: 0.3                      # m s⁻¹
+    wd10: 5.0                      # degrees
+    wgust: 0.5                     # m s⁻¹
+  csdi:
+    n_vars: 9
+    seq_len: 288                   # 24 h @ 5-min
+    n_neighbors: 8
+    n_side: 16
+    d_model: 128
+    n_layers: 6
+    n_heads: 8
+    sigma_min: 0.002
+    sigma_max: 80.0
+    sigma_data: 0.5
+    rho: 7.0
+    p_mean: -1.2
+    p_std: 1.2
+  conformal:
+    alpha: 0.10                    # nominal coverage 90 %
+    n_strata: 4                    # stratify by predicted magnitude decile
+  training:
+    lr: 1.0e-4
+    weight_decay: 1.0e-5
+    batch_size: 8
+    n_epochs: 80
+    warmup_steps: 1000
+    grad_clip: 1.0
+    p_block: 0.5
+    p_random: 0.25
+    p_var_dropout: 0.05
+
+# ---- Feature engineering -------------------------------------------
+features:
+  k_neighbors: 8                          # number of nearest stations (used by NeighborIndex)
+  k_nearest_stations: 8                   # alias for backward compatibility
+  idw_power: 2.0
+  idw_residual_against: hrrr
+  time_encoding: ["hod_sin","hod_cos","doy_sin","doy_cos"]
+  solar_geometry: true
+
+# ---- Models ---------------------------------------------------------
+models:
+  lightgbm:
+    enabled: true
+    n_estimators: 4000
+    learning_rate: 0.03
+    num_leaves: 127
+    min_data_in_leaf: 200
+    feature_fraction: 0.9
+    bagging_fraction: 0.9
+    bagging_freq: 5
+    n_jobs: 10
+    early_stopping_rounds: 200
+
+  # The U-Net is referenced as both `unet` and `attention_unet` in code.
+  # The two blocks below stay in sync; edit either, but prefer `unet`.
+  unet:
+    enabled: true
+    in_channels: 32              # covariates + k-NN features + IDW prior
+    out_channels: 9              # one per target variable
+    base_channels: 64
+    depth: 5
+    attn_at_stages: [3, 4, 5]
+    n_attn_heads: 8
+    ctx_dim: 128                 # station-token embedding width
+    dropout: 0.1
+
+  attention_unet:                # alias kept for older code paths
+    enabled: true
+    backbone: unet_attn
+    base_channels: 64
+    depth: 5
+    attn_at_stages: [3, 4, 5]
+    n_attn_heads: 8
+    activation: silu
+    norm: group
+    dropout: 0.1
+    tile_size: 256
+    batch_size: 8
+    grad_accum_steps: 4
+    epochs: 80
+    optimizer: adamw
+    lr: 3.0e-4
+    weight_decay: 1.0e-2
+    warmup_steps: 1000
+    scheduler: cosine
+    precision: bf16
+    early_stop_patience: 10
+
+  diffusion:
+    enabled: true
+    runtime: mlx                 # mlx | pytorch_mps
+    n_ensemble: 16               # samples per cell at inference
+
+    # EDM parameterization passed to EDMConfig(**cfg.models.diffusion.edm)
+    edm:
+      sigma_min: 0.002
+      sigma_max: 80.0
+      sigma_data: 0.5
+      rho: 7.0
+      p_mean: -1.2
+      p_std: 1.2
+
+    # Network kwargs passed to DiffusionUNet(**cfg.models.diffusion.network)
+    network:
+      in_channels: 32
+      out_channels: 9
+      base_channels: 48
+      depth: 4
+      n_attn_heads: 8
+      ctx_dim: 128
+      dropout: 0.1
+
+    # Training schedule for DiffusionTrainer
+    training:
+      lr: 2.0e-4
+      weight_decay: 1.0e-2
+      batch_size: 4
+      n_epochs: 100
+      grad_clip: 1.0
+      warmup_steps: 1000
+      n_sampling_steps: 32
+      tile_size: 256
+      grad_accum_steps: 8
+
+  stacker:
+    type: ridge
+    alphas: [0.01, 0.1, 1.0, 10.0, 100.0]
+    context_features: ["hour","season","elevation","nlcd_class"]
+
+# ---- Physics regularizers ------------------------------------------
+physics:
+  lapse_rate:
+    weight: 0.05
+    target_lapse_per_km: 6.5      # K per km, moist adiabatic-ish
+    gate_on_hpbl_min_m: 500
+  divergence_penalty:
+    weight: 0.02
+    anneal_epochs: 10
+  mrms_consistency:
+    weight: 0.1
+    variable: precip_5min
+
+# ---- Validation -----------------------------------------------------
+validation:
+  leave_station_out: true
+  blocked_months_per_year: 1
+  gridded_against:
+    - source: hrrr
+      variables: ["air_temperature","dew_point","wind_speed_10m","solar_radiation"]
+      mask_from_covariates: true
+    - source: mrms
+      variables: ["precip_5min"]
+      mask_from_covariates: true
+  metrics:
+    - rmse
+    - mae
+    - bias
+    - r2
+    - crps
+    - csi
+    - fss
+  csi_thresholds_mm: [0.1, 1.0, 5.0, 10.0, 25.0]
+  fss_windows_km: [1, 5, 10, 25]
+  stratify_by: ["season","time_of_day","nlcd_class","elevation_band"]
+
+# ---- Hardware -------------------------------------------------------
+hardware:
+  device: mps                     # mps | mlx | cpu
+  preferred_device: mps           # alias used by get_device()
+  pytorch_mps_high_watermark: 0.7
+  mps_high_watermark: 0.7         # alias used by configure_metal_environment()
+  omp_num_threads: 10
+  omp_threads: 10                 # alias used by configure_metal_environment()
+  dataloader_workers: 2
+  pin_memory: false               # unified memory; pinning is a no-op
+  prefetch_factor: 4
+  bf16: true
+  coreml_export: true             # for deployment-mode inference
+
+# ---- Logging --------------------------------------------------------
+logging:
+  level: INFO
+  mlflow:
+    enabled: true
+    experiment: kymesonet-interp
+  tensorboard:
+    enabled: true
+  wandb:
+    enabled: false
+    project: kymesonet-interp
+
+seed: 20260101

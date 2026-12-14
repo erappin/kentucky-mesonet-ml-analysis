@@ -1,0 +1,607 @@
+repo root: /home/pythoneric/mesonet_interpolation
+  runner     -> /home/pythoneric/mesonet_interpolation/src/imputation/runner.py [ok]
+  csdi       -> /home/pythoneric/mesonet_interpolation/src/imputation/csdi.py [ok]
+  strategies -> /home/pythoneric/mesonet_interpolation/src/imputation/strategies.py [ok]
+  features   -> /home/pythoneric/mesonet_interpolation/src/features/feature_engineering.py [ok]
+
+========================================================================
+ CLAIM 1: "Each long-gap window is sampled 32 times" (n_csdi_samples)
+========================================================================
+  --- runner.py (lines 64-66) ---
+     64 |     n_workers: int = 8
+     65 |     n_csdi_samples: int = 32
+     66 |     n_csdi_steps: int = 40
+  --- runner.py (lines 100-102) ---
+    100 |             n_workers=cfg.imputation.n_workers,
+    101 |             n_csdi_samples=cfg.imputation.n_csdi_samples,
+    102 |             n_csdi_steps=cfg.imputation.n_csdi_steps,
+  --- runner.py (lines 177-179) ---
+    177 |             self.csdi_net, x, cm, tm, sd, nv, nm,
+    178 |             self.csdi_cfg, n_samples=self.n_csdi_samples, n_steps=self.n_csdi_steps,
+    179 |         )                                              # (K, B, V, T)
+  --- csdi.py (lines 322-324) ---
+    322 |     cfg: CSDIConfig,
+    323 |     n_samples: int = 32,
+    324 |     n_steps: int = 40,
+  --- csdi.py (lines 325-327) ---
+    325 | ) -> torch.Tensor:
+    326 |     """Stack of ``n_samples`` independent draws. Returns ``(K, B, V, T)``."""
+    327 |     draws = []
+  --- csdi.py (lines 327-329) ---
+    327 |     draws = []
+    328 |     for _ in range(n_samples):
+    329 |         draws.append(
+
+  >> default n_csdi_samples = 32 in runner.py:65
+  >> Manuscript says 32. It matches only if the value above is 32
+     AND no config override changed it for the production run.
+
+========================================================================
+ CLAIM 2: "hard conditioning on observed values at every reverse-diffusion step"
+========================================================================
+  --- sampling loop in csdi.py (lines 282-312) ---
+    282 |     for i in range(n_steps):
+    283 |         s_cur = sigmas[i].expand(x.shape[0])
+    284 |         s_next = sigmas[i + 1]
+    285 | 
+    286 |         # Hard-condition: replace observed positions with their true (noised) value.
+    287 |         x = torch.where(cond_mask > 0.5, x_obs + sigmas[i] * torch.randn_like(x_obs), x)
+    288 | 
+    289 |         c_skip, c_out, c_in, _ = edm_preconditioning(sigmas[i], cfg.sigma_data)
+    290 |         f = net(c_in * x, x_obs, cond_mask, side, neigh_vals, neigh_mask, s_cur)
+    291 |         denoised = c_skip * x + c_out * f
+    292 |         d = (x - denoised) / sigmas[i].clamp(min=1e-8)
+    293 | 
+    294 |         # Euler step.
+    295 |         x_next = x + (s_next - sigmas[i]) * d
+    296 | 
+    297 |         # Heun correction (skipped on the final step).
+    298 |         if s_next > 0:
+    299 |             c_skip2, c_out2, c_in2, _ = edm_preconditioning(s_next, cfg.sigma_data)
+    300 |             f2 = net(c_in2 * x_next, x_obs, cond_mask, side, neigh_vals, neigh_mask,
+    301 |                      s_next.expand(x.shape[0]))
+    302 |             denoised2 = c_skip2 * x_next + c_out2 * f2
+    303 |             d2 = (x_next - denoised2) / s_next.clamp(min=1e-8)
+    304 |             x = x + 0.5 * (s_next - sigmas[i]) * (d + d2)
+    305 |         else:
+    306 |             x = x_next
+    307 | 
+    308 |     # Final hard-substitute of observed values.
+    309 |     x = torch.where(cond_mask > 0.5, x_obs, x)
+    310 |     return x
+    311 | 
+    312 | 
+
+  >> overwrite/blend of observed positions found INSIDE the step loop (lines [287, 309])
+
+========================================================================
+ CLAIM 3: CQR within predicted-magnitude deciles for precip and wind gust
+========================================================================
+  --- src/utils/grid.py (lines 3-7) ---
+      3 | 
+      4 | The analysis grid is defined in Lambert Conformal Conic (LCC) projection
+      5 | matching the HRRR native grid (lat_0=38.5, lon_0=-97.5), which allows direct
+      6 | sampling of HRRR fields without an additional reprojection pass. The grid is
+      7 | parameterized so the same code can produce 500 m / 1-hour analyses or
+  --- src/utils/grid.py (lines 28-32) ---
+     28 | 
+     29 | # Lambert Conformal Conic matching HRRR's native projection.
+     30 | HRRR_LCC_CRS = pyproj.CRS.from_proj4(
+     31 |     "+proj=lcc +lat_0=38.5 +lon_0=-97.5 "
+     32 |     "+lat_1=38.5 +lat_2=38.5 +R=6371229 +units=m +no_defs"
+  --- src/imputation/conformal.py (lines 1-5) ---
+      1 | """
+      2 | Conformal calibration of imputation uncertainty.
+      3 | 
+      4 | The diffusion imputer produces an ensemble of K samples per gap, from which
+      5 | we form empirical quantiles ``q_alpha``, ``q_1-alpha``. These intervals
+  --- src/imputation/conformal.py (lines 8-12) ---
+      8 | 
+      9 | We post-hoc rescale them with **Conformalized Quantile Regression (CQR;
+     10 | Romano, Patterson & Candès, 2019)**. On a held-out calibration set we
+     11 | compute non-conformity scores
+     12 | 
+  --- src/imputation/conformal.py (lines 20-24) ---
+     20 | 
+     21 | By the CQR theorem this interval has marginal coverage ≥ 1−α on exchangeable
+     22 | data, regardless of how miscalibrated the underlying quantiles were.
+     23 | 
+     24 | We fit one ``Q̂`` per variable; for very heteroskedastic variables
+  --- src/imputation/conformal.py (lines 25-29) ---
+     25 | (precipitation, wind gust) we additionally stratify by predicted magnitude
+     26 | decile to recover *conditional* coverage.
+     27 | """
+     28 | 
+     29 | from __future__ import annotations
+  --- src/imputation/conformal.py (lines 42-46) ---
+     42 | @dataclass
+     43 | class ConformalCalibrator:
+     44 |     """Per-variable additive conformal adjustment."""
+     45 | 
+     46 |     alpha: float = 0.10                                 # → 90 % nominal coverage
+  --- src/imputation/conformal.py (lines 43-47) ---
+     43 | class ConformalCalibrator:
+     44 |     """Per-variable additive conformal adjustment."""
+     45 | 
+     46 |     alpha: float = 0.10                                 # → 90 % nominal coverage
+     47 |     n_strata: int = 1                                   # > 1 enables stratified CQR
+  --- src/imputation/conformal.py (lines 46-50) ---
+     46 |     alpha: float = 0.10                                 # → 90 % nominal coverage
+     47 |     n_strata: int = 1                                   # > 1 enables stratified CQR
+     48 |     adjustments: Dict[str, np.ndarray] = field(default_factory=dict)
+     49 |     strata_edges: Dict[str, np.ndarray] = field(default_factory=dict)
+     50 | 
+  --- src/imputation/conformal.py (lines 116-120) ---
+    116 |         if var not in self.adjustments:
+    117 |             logger.warning("No conformal fit for variable '%s'; returning raw bounds.", var)
+    118 |             return q_lo, q_hi
+    119 | 
+    120 |         q_hat = self.adjustments[var]
+  --- src/imputation/conformal.py (lines 144-148) ---
+    144 |     @classmethod
+    145 |     def load(cls, path: Path) -> "ConformalCalibrator":
+    146 |         payload = json.loads(Path(path).read_text())
+    147 |         return cls(
+    148 |             alpha=payload["alpha"],
+  --- src/imputation/training.py (lines 8-12) ---
+      8 | * Uses a different sampling distribution (synthetic-mask augmentation).
+      9 | * Has its own conformal-calibration phase after training.
+     10 | 
+     11 | The training data are windows of length ``T`` (typically 288 = 24 h at
+     12 | 5-min cadence) extracted from the validation-passed station cache. Each
+  --- src/imputation/training.py (lines 41-45) ---
+     41 | )
+     42 | from .conformal import ConformalCalibrator
+     43 | from .csdi import CSDIConfig, CSDINet, csdi_edm_loss, csdi_sample_ensemble, synthetic_mask
+     44 | 
+     45 | logger = logging.getLogger(__name__)
+  --- src/imputation/training.py (lines 243-247) ---
+    243 | # --------------------------------------------------------------------------- #
+    244 | #  Conformal calibration phase                                                #
+    245 | # --------------------------------------------------------------------------- #
+    246 | @torch.inference_mode()
+    247 | def calibrate(
+  --- src/imputation/training.py (lines 254-258) ---
+    254 |     device: Optional[torch.device] = None,
+    255 | ) -> ConformalCalibrator:
+    256 |     """Fit a :class:`ConformalCalibrator` on the validation year.
+    257 | 
+    258 |     For each batch, apply a synthetic mask, sample an ensemble, take the
+  --- src/imputation/training.py (lines 255-259) ---
+    255 | ) -> ConformalCalibrator:
+    256 |     """Fit a :class:`ConformalCalibrator` on the validation year.
+    257 | 
+    258 |     For each batch, apply a synthetic mask, sample an ensemble, take the
+    259 |     α/2 and 1−α/2 quantiles as the lower/upper bounds, and accumulate
+  --- src/imputation/training.py (lines 264-268) ---
+    264 |     rng = np.random.default_rng(42)
+    265 |     cal = ConformalCalibrator(alpha=alpha, n_strata=1)
+    266 | 
+    267 |     pooled: dict[int, dict[str, list]] = {}
+    268 |     for batch in val_loader:
+  --- src/imputation/runner.py (lines 9-13) ---
+      9 | 4. Projects the result onto the physically feasible set.
+     10 | 5. Calibrates the per-cell uncertainty with the conformal adjustment.
+     11 | 6. Writes a *gap-filled cache* with three new columns per record:
+     12 |    ``imp_flag``, ``imp_sigma``, ``imp_method``.
+     13 | 
+  --- src/imputation/runner.py (lines 36-40) ---
+     36 | 
+     37 | from .conformal import ConformalCalibrator
+     38 | from .csdi import CSDIConfig, CSDINet, csdi_sample_ensemble
+     39 | from .gap_detection import (
+     40 |     GAP_OBSERVED, GAP_TYPE_A, GAP_TYPE_B, GAP_TYPE_C, GAP_TYPE_D,
+  --- src/imputation/runner.py (lines 61-65) ---
+     61 |     csdi_net: Optional[CSDINet] = None
+     62 |     calibrator: Optional[ConformalCalibrator] = None
+     63 |     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
+     64 |     n_workers: int = 8
+     65 |     n_csdi_samples: int = 32
+  --- src/imputation/runner.py (lines 90-94) ---
+     90 | 
+     91 |         cal_path = Path(cfg.paths.checkpoints) / "conformal.json"
+     92 |         calibrator = ConformalCalibrator.load(cal_path) if cal_path.exists() else None
+     93 | 
+     94 |         return cls(
+  --- src/imputation/runner.py (lines 91-95) ---
+     91 |         cal_path = Path(cfg.paths.checkpoints) / "conformal.json"
+     92 |         calibrator = ConformalCalibrator.load(cal_path) if cal_path.exists() else None
+     93 | 
+     94 |         return cls(
+     95 |             detector_cfg=det_cfg,
+  --- src/imputation/runner.py (lines 259-263) ---
+    259 | 
+    260 |         # ---------- Conformal calibration ---------- #
+    261 |         if self.calibrator is not None:
+    262 |             for var in df["variable"].unique().to_list():
+    263 |                 m = df["variable"].to_numpy() == var
+
+  >> conformal code exists (see above); check that (a) deciles/bins appear and (b) precip + gust are routed through the binned path
+
+========================================================================
+ CLAIM 4: covariate_lookup: hourly covariates -> 5-min window (interp or repeat?)
+========================================================================
+  --- runner.py (lines 192-232) ---
+    192 |         covariate_lookup,                # callable: time -> ndarray (C, T)
+    193 |         neighbor_index,                  # callable: station, time -> (K-nearest values, mask)
+    194 |     ) -> Path:
+    195 |         """Fill all gaps in ``in_cache`` and write to ``out_cache``.
+    196 | 
+    197 |         Parameters
+    198 |         ----------
+    199 |         in_cache
+    200 |             QC'd station Parquet from :class:`MesonetLoader`.
+    201 |         out_cache
+    202 |             Output Parquet path.
+    203 |         covariate_lookup, neighbor_index
+    204 |             Functors injected from the main pipeline. Kept abstract here
+    205 |             so the runner is testable without the satellite stack.
+    206 |         """
+    207 |         df = pl.read_parquet(in_cache)
+    208 |         logger.info("Loaded %d observations from %s", len(df), in_cache)
+    209 | 
+    210 |         df = classify_gaps(df, cfg=self.detector_cfg)
+    211 |         logger.info("Gap classification summary:\n%s", gap_summary(df))
+    212 | 
+    213 |         # New columns to populate.
+    214 |         n = len(df)
+    215 |         imp_flag = df["gap_type"].to_numpy().astype(np.uint8)
+    216 |         imp_sigma = np.zeros(n, dtype=np.float32)
+    217 |         imp_value = df["value"].to_numpy().astype(np.float32).copy()
+    218 | 
+    219 |         cv_regs = register_analytical_regressors()
+    220 | 
+    221 |         # ---------- Cheap strategies in a thread pool ---------- #
+    222 |         def _one_group(group):
+    223 |             station_id, variable = group[0]["station_id"][0], group[0]["variable"][0]
+    224 |             grp_df = group[0].sort("time")
+    225 |             idx = grp_df["__row_index"].to_numpy()
+    226 |             times = grp_df["time"].to_numpy()
+    227 |             values = grp_df["value"].to_numpy().astype(np.float32)
+    228 |             valid = grp_df["is_valid"].to_numpy()
+    229 |             gtype = grp_df["gap_type"].to_numpy().astype(np.uint8)
+    230 | 
+    231 |             # Sibling variables at the same station: minimal join.
+    232 |             sibling = group[1]
+  --- runner.py (lines 203-243) ---
+    203 |         covariate_lookup, neighbor_index
+    204 |             Functors injected from the main pipeline. Kept abstract here
+    205 |             so the runner is testable without the satellite stack.
+    206 |         """
+    207 |         df = pl.read_parquet(in_cache)
+    208 |         logger.info("Loaded %d observations from %s", len(df), in_cache)
+    209 | 
+    210 |         df = classify_gaps(df, cfg=self.detector_cfg)
+    211 |         logger.info("Gap classification summary:\n%s", gap_summary(df))
+    212 | 
+    213 |         # New columns to populate.
+    214 |         n = len(df)
+    215 |         imp_flag = df["gap_type"].to_numpy().astype(np.uint8)
+    216 |         imp_sigma = np.zeros(n, dtype=np.float32)
+    217 |         imp_value = df["value"].to_numpy().astype(np.float32).copy()
+    218 | 
+    219 |         cv_regs = register_analytical_regressors()
+    220 | 
+    221 |         # ---------- Cheap strategies in a thread pool ---------- #
+    222 |         def _one_group(group):
+    223 |             station_id, variable = group[0]["station_id"][0], group[0]["variable"][0]
+    224 |             grp_df = group[0].sort("time")
+    225 |             idx = grp_df["__row_index"].to_numpy()
+    226 |             times = grp_df["time"].to_numpy()
+    227 |             values = grp_df["value"].to_numpy().astype(np.float32)
+    228 |             valid = grp_df["is_valid"].to_numpy()
+    229 |             gtype = grp_df["gap_type"].to_numpy().astype(np.uint8)
+    230 | 
+    231 |             # Sibling variables at the same station: minimal join.
+    232 |             sibling = group[1]
+    233 |             sib_v = {v: sibling[v]["value"] for v in sibling}
+    234 |             sib_m = {v: sibling[v]["is_valid"] for v in sibling}
+    235 | 
+    236 |             neigh_mean = neighbor_index.mean_series(station_id, variable, times)
+    237 | 
+    238 |             f, s, _ = self._fill_a_b_d(
+    239 |                 variable, times, values, valid, gtype,
+    240 |                 sib_v, sib_m, neigh_mean, cv_regs,
+    241 |             )
+    242 |             return idx, f, s
+    243 | 
+  --- runner.py (lines 257-297) ---
+    257 |                 covariate_lookup, neighbor_index,
+    258 |             )
+    259 | 
+    260 |         # ---------- Conformal calibration ---------- #
+    261 |         if self.calibrator is not None:
+    262 |             for var in df["variable"].unique().to_list():
+    263 |                 m = df["variable"].to_numpy() == var
+    264 |                 if not m.any():
+    265 |                     continue
+    266 |                 lo = imp_value[m] - imp_sigma[m]
+    267 |                 hi = imp_value[m] + imp_sigma[m]
+    268 |                 lo_c, hi_c = self.calibrator.apply(var, lo, hi)
+    269 |                 imp_sigma[m] = 0.5 * (hi_c - lo_c)
+    270 | 
+    271 |         # ---------- Physical projection (per timestamp, all vars) ---------- #
+    272 |         imp_value, imp_sigma = self._project_all(df, imp_value, imp_sigma)
+    273 | 
+    274 |         # ---------- Write output ---------- #
+    275 |         out = (
+    276 |             df.with_columns(
+    277 |                 pl.Series("value_filled", imp_value),
+    278 |                 pl.Series("imp_sigma", imp_sigma),
+    279 |                 pl.Series("imp_flag", imp_flag),
+    280 |             )
+    281 |         )
+    282 |         out_cache.parent.mkdir(parents=True, exist_ok=True)
+    283 |         out.write_parquet(out_cache)
+    284 |         logger.info("Wrote gap-filled cache to %s", out_cache)
+    285 |         return out_cache
+    286 | 
+    287 |     # ------------------------------------------------------------------ #
+    288 |     #  Internal: CSDI batching                                           #
+    289 |     # ------------------------------------------------------------------ #
+    290 |     def _impute_long_gaps(
+    291 |         self,
+    292 |         df: pl.DataFrame,
+    293 |         imp_value: np.ndarray,
+    294 |         imp_sigma: np.ndarray,
+    295 |         covariate_lookup,
+    296 |         neighbor_index,
+    297 |     ) -> None:
+  --- runner.py (lines 295-335) ---
+    295 |         covariate_lookup,
+    296 |         neighbor_index,
+    297 |     ) -> None:
+    298 |         """Build sliding windows around each Type C run and run CSDI."""
+    299 |         T = self.csdi_cfg.seq_len
+    300 |         # Identify run ids that are Type C.
+    301 |         runs = (
+    302 |             df.filter(pl.col("gap_type") == GAP_TYPE_C)
+    303 |             .group_by(["station_id", "variable", "run_id"])
+    304 |             .agg(
+    305 |                 pl.col("time").min().alias("t_start"),
+    306 |                 pl.col("time").max().alias("t_end"),
+    307 |             )
+    308 |         )
+    309 |         for row in runs.iter_rows(named=True):
+    310 |             window = neighbor_index.window_for(
+    311 |                 station_id=row["station_id"],
+    312 |                 t_start=row["t_start"],
+    313 |                 t_end=row["t_end"],
+    314 |                 seq_len=T,
+    315 |             )
+    316 |             if window is None:
+    317 |                 continue
+    318 | 
+    319 |             mean, std = self._fill_type_c_batch(
+    320 |                 window_obs=window["values"][None],
+    321 |                 window_mask=window["mask"][None],
+    322 |                 target_mask=window["target"][None],
+    323 |                 side=covariate_lookup(window["times"])[None],
+    324 |                 neigh_vals=window["neigh_vals"][None],
+    325 |                 neigh_mask=window["neigh_mask"][None],
+    326 |             )
+    327 | 
+    328 |             # Scatter back into the global arrays.
+    329 |             row_idx = window["row_index"]
+    330 |             mask = window["target"].astype(bool)
+    331 |             imp_value[row_idx[mask.ravel()]] = mean[0].reshape(-1)[mask.ravel()]
+    332 |             imp_sigma[row_idx[mask.ravel()]] = std[0].reshape(-1)[mask.ravel()]
+    333 | 
+    334 |     # ------------------------------------------------------------------ #
+    335 |     #  Per-timestamp projection                                          #
+  --- runner.py (lines 323-363) ---
+    323 |                 side=covariate_lookup(window["times"])[None],
+    324 |                 neigh_vals=window["neigh_vals"][None],
+    325 |                 neigh_mask=window["neigh_mask"][None],
+    326 |             )
+    327 | 
+    328 |             # Scatter back into the global arrays.
+    329 |             row_idx = window["row_index"]
+    330 |             mask = window["target"].astype(bool)
+    331 |             imp_value[row_idx[mask.ravel()]] = mean[0].reshape(-1)[mask.ravel()]
+    332 |             imp_sigma[row_idx[mask.ravel()]] = std[0].reshape(-1)[mask.ravel()]
+    333 | 
+    334 |     # ------------------------------------------------------------------ #
+    335 |     #  Per-timestamp projection                                          #
+    336 |     # ------------------------------------------------------------------ #
+    337 |     def _project_all(
+    338 |         self,
+    339 |         df: pl.DataFrame,
+    340 |         values: np.ndarray,
+    341 |         sigma: np.ndarray,
+    342 |     ) -> Tuple[np.ndarray, np.ndarray]:
+    343 |         """Apply Dykstra projection to each station-timestamp row."""
+    344 |         wide = (
+    345 |             df.with_columns(pl.Series("value_filled", values))
+    346 |             .pivot(values="value_filled", index=["station_id", "time"], on="variable")
+    347 |         )
+    348 |         var_cols = [c for c in wide.columns if c not in ("station_id", "time")]
+    349 |         arrs = {v: wide[v].to_numpy().astype(np.float64) for v in var_cols}
+    350 | 
+    351 |         projected = dykstra_project(arrs)
+    352 | 
+    353 |         # Map back into long format. Build (station_id, time) → projected dict.
+    354 |         long_idx = df.select(["station_id", "time", "variable"]).with_row_index("__i")
+    355 |         wide_idx = wide.select(["station_id", "time"]).with_row_index("__j")
+    356 |         joined = long_idx.join(wide_idx, on=["station_id", "time"], how="left")
+    357 |         i = joined["__i"].to_numpy()
+    358 |         j = joined["__j"].to_numpy()
+    359 |         vars_ = joined["variable"].to_numpy()
+    360 | 
+    361 |         out_values = values.copy()
+    362 |         for v in var_cols:
+    363 |             sel = vars_ == v
+
+  >> UNRESOLVED
+  >> If UNRESOLVED, read the shown blocks and decide by eye.
+
+========================================================================
+ CLAIM 5: "remain flagged as missing" -- runner handling of window_for None
+========================================================================
+  --- runner.py around window_for (lines 308-325) ---
+    308 |         )
+    309 |         for row in runs.iter_rows(named=True):
+    310 |             window = neighbor_index.window_for(
+    311 |                 station_id=row["station_id"],
+    312 |                 t_start=row["t_start"],
+    313 |                 t_end=row["t_end"],
+    314 |                 seq_len=T,
+    315 |             )
+    316 |             if window is None:
+    317 |                 continue
+    318 | 
+    319 |             mean, std = self._fill_type_c_batch(
+    320 |                 window_obs=window["values"][None],
+    321 |                 window_mask=window["mask"][None],
+    322 |                 target_mask=window["target"][None],
+    323 |                 side=covariate_lookup(window["times"])[None],
+    324 |                 neigh_vals=window["neigh_vals"][None],
+    325 |                 neigh_mask=window["neigh_mask"][None],
+
+  >> None branch exists (lines [316]) -- read what it does (skip? log? fallback?)
+
+========================================================================
+ CLAIM 6: neighbour mean "after centring" -- offset adjustment before Kalman?
+========================================================================
+  --- feature_engineering.py (lines 293-306) ---
+    293 | #    .mean_series(station_id, variable, times)
+    294 | #        Mean of the K nearest valid stations for the given variable
+    295 | #        at each timestamp. Used by the Kalman smoother for Type B.
+    296 | #
+    297 | #    .window_for(station_id, t_start, t_end, seq_len)
+    298 | #        Centered window around a long outage, with the K nearest
+    299 | #        stations' values+masks packed as side info for CSDI.
+    300 | # ---------------------------------------------------------------------
+    301 | 
+    302 | 
+    303 | import polars as pl
+    304 | from scipy.spatial import cKDTree
+    305 | 
+    306 | 
+  --- feature_engineering.py (lines 366-379) ---
+    366 |         t_start = pd.Timestamp(t_start)
+    367 |         t_end = pd.Timestamp(t_end)
+    368 |         dur = (t_end - t_start).total_seconds() / 60.0
+    369 |         # Center a seq_len window on the gap.
+    370 |         half = seq_len * self.cadence_minutes // 2
+    371 |         center = t_start + (t_end - t_start) / 2
+    372 |         win_start = center - pd.Timedelta(minutes=half)
+    373 |         times = pd.date_range(win_start,
+    374 |                               periods=seq_len,
+    375 |                               freq=f"{self.cadence_minutes}min")
+    376 | 
+    377 |         # Pull values for this station and its neighbours.
+    378 |         if station_id not in self.metadata.index:
+    379 |             return None
+  --- feature_engineering.py (lines 367-380) ---
+    367 |         t_end = pd.Timestamp(t_end)
+    368 |         dur = (t_end - t_start).total_seconds() / 60.0
+    369 |         # Center a seq_len window on the gap.
+    370 |         half = seq_len * self.cadence_minutes // 2
+    371 |         center = t_start + (t_end - t_start) / 2
+    372 |         win_start = center - pd.Timedelta(minutes=half)
+    373 |         times = pd.date_range(win_start,
+    374 |                               periods=seq_len,
+    375 |                               freq=f"{self.cadence_minutes}min")
+    376 | 
+    377 |         # Pull values for this station and its neighbours.
+    378 |         if station_id not in self.metadata.index:
+    379 |             return None
+    380 |         lat = self.metadata.loc[station_id, "latitude"]
+  --- feature_engineering.py (lines 382-395) ---
+    382 |         q = np.array([lat, lon * np.cos(np.deg2rad(lat))])
+    383 |         _, idx = self.tree.query(q, k=self.k + 1)
+    384 |         neighbours = [self._station_ids[i] for i in idx
+    385 |                       if self._station_ids[i] != station_id][: self.k]
+    386 | 
+    387 |         # Read all variables for the central station + neighbours at the
+    388 |         # window timestamps. Wide-pivot per station per variable.
+    389 |         all_ids = [station_id] + neighbours
+    390 |         df = (
+    391 |             pl.scan_parquet(self.cache_path)
+    392 |             .filter(
+    393 |                 (pl.col("station_id").is_in(all_ids))
+    394 |                 & (pl.col("time").is_in(list(times)))
+    395 |             )
+  --- feature_engineering.py (lines 400-413) ---
+    400 |         variables = sorted(df["variable"].unique().to_list())
+    401 |         V = len(variables)
+    402 |         T = len(times)
+    403 |         K = len(neighbours)
+    404 | 
+    405 |         # Central station arrays.
+    406 |         values = np.full((V, T), np.nan, dtype=np.float32)
+    407 |         mask = np.zeros((V, T), dtype=np.float32)
+    408 |         target = np.zeros((V, T), dtype=np.float32)
+    409 |         row_index = np.full((V, T), -1, dtype=np.int64)
+    410 | 
+    411 |         # Neighbour arrays.
+    412 |         neigh_vals = np.zeros((V, T, K), dtype=np.float32)
+    413 |         neigh_mask = np.zeros((V, T, K), dtype=np.float32)
+  --- feature_engineering.py (lines 432-445) ---
+    432 |                 # Map neighbour id to column index.
+    433 |                 ki = neighbours.index(r["station_id"]) if r["station_id"] in neighbours else None
+    434 |                 if ki is not None and valid:
+    435 |                     neigh_vals[vi, ti, ki] = float(val)
+    436 |                     neigh_mask[vi, ti, ki] = 1.0
+    437 |         # Replace NaNs in central station observations with zero +
+    438 |         # mask=0 so the network input is always finite.
+    439 |         values = np.where(np.isfinite(values), values, 0.0)
+    440 |         return {
+    441 |             "values": values, "mask": mask, "target": target,
+    442 |             "times": times.to_numpy(), "neigh_vals": neigh_vals,
+    443 |             "neigh_mask": neigh_mask, "row_index": row_index,
+    444 |         }
+    445 | 
+  --- strategies.py (lines 94-107) ---
+     94 |     params: LocalLinearState,
+     95 |     neigh: Optional[np.ndarray] = None,
+     96 | ) -> Tuple[np.ndarray, np.ndarray]:
+     97 |     """Forward filter, backward smoother for a local-linear model.
+     98 | 
+     99 |     If ``neigh`` (mean of nearby stations after centring) is provided, it
+    100 |     is used as a regression covariate on the level. This is the
+    101 |     "co-kriging in time" interpretation: nearby stations inform the
+    102 |     central station's level when the central station is missing.
+    103 |     """
+    104 |     n = len(obs)
+    105 |     F = np.array([[1.0, 1.0], [0.0, 1.0]])
+    106 |     Q = np.diag([params.sigma_level ** 2, params.sigma_slope ** 2])
+    107 |     H = np.array([[1.0, 0.0]])
+  --- strategies.py (lines 97-110) ---
+     97 |     """Forward filter, backward smoother for a local-linear model.
+     98 | 
+     99 |     If ``neigh`` (mean of nearby stations after centring) is provided, it
+    100 |     is used as a regression covariate on the level. This is the
+    101 |     "co-kriging in time" interpretation: nearby stations inform the
+    102 |     central station's level when the central station is missing.
+    103 |     """
+    104 |     n = len(obs)
+    105 |     F = np.array([[1.0, 1.0], [0.0, 1.0]])
+    106 |     Q = np.diag([params.sigma_level ** 2, params.sigma_slope ** 2])
+    107 |     H = np.array([[1.0, 0.0]])
+    108 |     R = np.array([[params.sigma_obs ** 2]])
+    109 | 
+    110 |     # Storage.
+
+  >> centring-adjacent code near neighbour mean in strategies.py lines [99, 102] -- read to confirm mechanism
+  >> If an offset IS removed: write 'adjusted for inter-station offsets'.
+  >> If nothing found: docstring's 'after centring' may itself be stale; fix the docstring.
+
+========================================================================
+ SUMMARY (read the evidence above before trusting these one-liners)
+========================================================================
+  1) n_csdi_samples: default n_csdi_samples = 32 in runner.py:65
+  2) hard conditioning: overwrite/blend of observed positions found INSIDE the step loop (lines [287, 309])
+  3) CQR-in-deciles: conformal code exists (see above); check that (a) deciles/bins appear and (b) precip + gust are routed through the binned path
+  4) covariate alignment: UNRESOLVED
+  5) None handling: None branch exists (lines [316]) -- read what it does (skip? log? fallback?)
+  6) centring: centring-adjacent code near neighbour mean in strategies.py lines [99, 102] -- read to confirm mechanism
+
+Manuscript actions keyed to findings:
+  1: if value != 32 -> change '32 times' to the real value
+  2: if no per-step re-imposition -> drop 'at every reverse-diffusion step'
+  3: if not implemented -> cut the decile sentence or move to future work
+  4: interp -> reinstate 'interpolated to the window'; repeat -> 'held constant within each hour'
+  5: match the sentence to the actual None behavior
+  6: centred -> add 'adjusted for inter-station offsets'

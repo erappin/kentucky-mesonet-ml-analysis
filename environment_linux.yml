@@ -1,0 +1,192 @@
+# =====================================================================
+# Conda environment — LINUX SERVER PORT of the Kentucky Mesonet Spatial
+# Interpolation Pipeline.
+#
+# Target hardware (from System76 Quote 169514):
+#   * 2x AMD EPYC 9754  (128 cores / 256 threads each = 256C / 512T)
+#   * 1024 GB DDR5-4800 (16x 64 GB)
+#   * 2x NVIDIA RTX A6000, 48 GB each (Ampere, sm_86)
+#   * 12x 7.68 TB Samsung PM9A3 NVMe (~92 TB raw)
+#   * Ubuntu 22.04 LTS Server
+#
+# This is a port of the M4 Max environment.yml. Differences:
+#   * osx-arm64 -> linux-64
+#   * PyTorch MPS -> PyTorch CUDA 12.4 (pytorch + pytorch-cuda from
+#     the official `pytorch` channel)
+#   * MLX (Apple-only) -> removed; diffusion sampling moves to PyTorch
+#     DDP (see src/models/diffusion_cuda.py)
+#   * CoreML export removed (Apple-only); replaced by TensorRT export
+#     for deployment-mode inference
+#   * LightGBM keeps the CPU build — the A6000s have plenty of work
+#     already from the U-Net and diffusion model, and the EPYC 9754s
+#     give us 128 hardware threads per CPU socket for free
+#   * Adds: nccl, nvidia-ml-py, tensorrt, triton (used by torch.compile)
+# =====================================================================
+#
+# Create with:   mamba env create -f environment_linux.yml
+# Activate:      conda activate mesonet-interp
+# Update with:   mamba env update -f environment_linux.yml --prune
+#
+# Host prerequisite (handled by scripts/setup_environment_linux.sh):
+#   - NVIDIA driver >= 550 (for CUDA 12.4 runtime)
+#   - The CUDA toolkit itself comes with pytorch-cuda; you do not need
+#     to install /usr/local/cuda separately for inference. You DO need
+#     it on the host if you plan to build TensorRT engines or run
+#     `nvcc`-compiled extensions (rare in this project).
+
+name: mesonet-interp
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+
+dependencies:
+  # ---------- Core Python ----------
+  - python=3.11
+  - pip>=24.0
+  - setuptools
+  - wheel
+
+  # ---------- PyTorch + CUDA ----------
+  # pytorch-cuda=12.4 pulls the matching CUDA runtime libraries into
+  # the conda env, so the host only needs the NVIDIA driver. Pin the
+  # PyTorch version against bf16/SDPA improvements landed in 2.4.
+  - pytorch>=2.4,<2.6
+  - pytorch-cuda=12.4
+  - torchvision
+  - torchaudio
+  - pytorch-mutex=*=cuda
+
+  # NCCL is the multi-GPU collective communications backend used by DDP.
+  # It is normally pulled in by pytorch-cuda, but pin it explicitly so
+  # `torch.distributed` is never surprised by an ABI bump.
+  - nccl
+
+  # CUDA-aware compiler stack for torch.compile / triton kernels.
+  - cuda-nvcc=12.4
+  - cuda-cudart=12.4
+  - cuda-version=12.4
+
+  # ---------- Gradient boosting (CPU build; 256 cores is plenty) ----------
+  - lightgbm>=4.3
+  - xgboost
+  - scikit-learn>=1.4
+
+  # ---------- Numerics ----------
+  - numpy>=1.26,<2.0      # held below 2.0 for rasterio/zarr compatibility
+  - scipy
+  - numba                 # CPU JIT for the QC and physics regularizers
+  - polars-lts-cpu        # AVX-512 build is faster on EPYC than the default
+  - pandas
+  - pyarrow
+
+  # ---------- Geospatial ----------
+  - xarray>=2024.3
+  - zarr>=2.17,<3
+  - dask>=2024.5
+  - dask-jobqueue
+  - rasterio
+  - rioxarray
+  - pyproj
+  - shapely
+  - geopandas
+  - cartopy
+  - netcdf4
+  - h5netcdf
+  - fsspec
+  - s3fs
+
+  # ---------- Meteorological data fetchers ----------
+  - herbie-data            # HRRR + RAP downloader (conda-forge)
+  - cfgrib
+  - eccodes
+  - metpy
+  - siphon
+
+  # ---------- Experiment management ----------
+  - hydra-core>=1.3
+  - omegaconf
+  - optuna>=3.5
+  - tqdm
+  - rich
+  - typer
+  - python-dotenv
+
+  # ---------- I/O perf ----------
+  - lz4
+  - zstandard
+  - blosc
+
+  # ---------- Dev tooling ----------
+  - jupyterlab
+  - ipywidgets
+  - matplotlib
+  - seaborn
+  - pytest
+  - pytest-cov
+  - black
+  - ruff
+  - mypy
+  - pre-commit
+
+  # ---------- Locking ----------
+  - conda-lock
+
+  # ---------- pip-only ----------
+  - pip:
+    # GOES-16/19 ABI downloader (not on conda-forge as a complete dep set)
+    - goes2go
+
+    # PyTorch ecosystem add-ons
+    - einops
+    - timm
+    - lightning>=2.2          # we only use the LightningModule wrapper
+                              # for training, not the CLI
+    - torchmetrics
+    - torch-tb-profiler
+    - wandb                    # optional; falls back to local CSV logger
+                              # if WANDB_MODE=offline
+
+    # Diffusion-specific
+    - diffusers>=0.27          # only used for sampler scaffolding;
+                              # core EDM logic is hand-rolled
+    - accelerate>=0.30
+
+    # Conformal calibration for the gap-filler uncertainty bands
+    - mapie>=0.8
+
+    # NVIDIA Management Library — for src/utils/cuda_utils.py to query
+    # per-GPU memory and utilization in the sanity report
+    - nvidia-ml-py>=12
+
+    # TensorRT for deployment-mode export (analogous to the CoreML path
+    # on macOS). Optional at training time.
+    - tensorrt>=10.0
+    - onnx
+    - onnxruntime-gpu
+
+    # Plotting / report
+    - reportlab
+    - kaleido
+
+# =====================================================================
+# Notes on installation order
+# =====================================================================
+# 1. The `pytorch-cuda=12.4` metapackage MUST come from the `pytorch`
+#    channel, which is why it is listed first. If conda-forge wins the
+#    pytorch solve you will end up with the CPU build and silent
+#    failure at the first .cuda() call.
+#
+# 2. `polars-lts-cpu` is preferred over plain `polars` on EPYC because
+#    the default polars wheel uses AVX2 intrinsics that miss the AVX-512
+#    code paths the Zen 4c cores actually support. The lts-cpu build is
+#    compiled with `-march=znver4`.
+#
+# 3. `numpy` is pinned below 2.0 because `rasterio` and several pip-only
+#    packages (`goes2go`, older `herbie` releases) still emit numpy 1.x
+#    deprecation warnings or hard-fail on numpy 2.0. Revisit this pin
+#    when those upstreams ship 2.0-compatible releases.
+#
+#    in the same pip section. Conda's pip resolver handles this when
+#    they are listed in order above.

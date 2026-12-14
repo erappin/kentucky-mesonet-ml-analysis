@@ -1,0 +1,159 @@
+# =====================================================================
+#  config_linux.yaml — SERVER OVERLAY
+# =====================================================================
+#
+#  This file is merged ON TOP of the original config/config.yaml at
+#  startup time, replacing only the `hardware:` and per-model
+#  performance keys. All scientific configuration (variables, grid,
+#  cross-validation windows, physics regularizers, gap-filler logic)
+#  is INHERITED unchanged from config.yaml so results stay comparable
+#  to the M4 development runs.
+#
+#  Activated by:
+#      python scripts/run_pipeline_ddp.py --config-name=config_linux <command>
+#  or by setting `MESONET_OVERLAY=config_linux` and letting
+#  src/utils/config.py merge it automatically.
+#
+#  Hardware reference (System76 Quote 169514):
+#    - 2x AMD EPYC 9754  (256 cores total)
+#    - 1024 GB DDR5-4800
+#    - 2x NVIDIA RTX A6000 (48 GB each; 96 GB total VRAM)
+#    - 12x 7.68 TB Samsung PM9A3 NVMe (~92 TB raw)
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Hardware
+# ---------------------------------------------------------------------
+hardware:
+  # Device selection. The pipeline auto-picks `cuda:LOCAL_RANK` under
+  # torchrun and `cuda:0` otherwise. Setting `device: cpu` here forces
+  # CPU-only mode (useful for quick QC / regression tests).
+  device: cuda
+  preferred_device: cuda
+
+  # ----- Thread budget -----
+  # 256 cores / 2 DDP workers = 128 cores per worker.
+  # Split 64 to BLAS, 64 to the DataLoader + augmentation stack.
+  omp_threads: 64
+  dataloader_workers: 8           # per-rank; 16 total across both GPUs
+  prefetch_factor: 4
+  pin_memory: true                # discrete GPU; pinning matters now
+
+  # ----- CUDA allocator -----
+  # Long training runs benefit from expandable_segments. Keep
+  # max_split_size_mb modest so small alloc churn does not fragment
+  # the 48 GB pool.
+  cuda_alloc_max_split_mb: 512
+  cuda_alloc_expandable_segments: true
+
+  # ----- Numerical precision -----
+  precision: bf16                 # bf16 | fp16 | fp32
+  tf32_matmul: true               # speeds up FP32 matmul ~1.7x on A6000
+  tf32_cudnn: true
+  cudnn_benchmark: true
+  cudnn_deterministic: false      # set true for paper-grade reproducibility
+                                  # at ~10% throughput cost
+  float32_matmul_precision: high
+
+  # ----- DDP / NCCL -----
+  ddp_backend: nccl
+  ddp_find_unused_parameters: false
+  ddp_static_graph: true          # enables overlap of grad sync w/ backward
+  nccl_debug: ""                  # "" | "WARN" | "INFO"
+
+  # ----- torch.compile -----
+  # Off in development, on in production. The first compile pass takes
+  # ~3 minutes per model on the A6000; subsequent epochs are ~25% faster.
+  compile: false
+
+  # ----- Gradient clipping -----
+  grad_clip: 1.0
+
+  # ----- Removed Mac-only keys -----
+  # pytorch_mps_high_watermark: REMOVED (MPS not present)
+  # coreml_export: REMOVED. The Linux equivalent below.
+  tensorrt_export: false          # set true to dump engines after train
+
+# ---------------------------------------------------------------------
+# Storage layout (12x 7.68 TB NVMe)
+# ---------------------------------------------------------------------
+# Suggested partition scheme — see docs/STORAGE.md for the full rationale.
+# Edit paths.yaml to point at whatever your sysadmin actually built.
+storage:
+  # Recommended: hardware-RAID 10 across 10 drives (~38 TB usable),
+  # 2 drives held as hot spares. Or ZFS RAIDZ2 across all 12 (~76 TB).
+  # The 16-port RAID card in the quote handles either.
+  scratch_dir: /data/scratch        # tile cache, intermediate Zarr
+  data_dir:    /data/mesonet        # KYmesDATAnew/, satellite caches
+  output_dir:  /data/outputs        # final analysis Zarr, reports
+  checkpoint_dir: /data/checkpoints # trained model weights
+  # zarr chunking: align with stripe size. Default below assumes a
+  # 256 KB RAID-10 stripe and zstd-compressed chunks.
+  zarr_chunk_mb: 4
+
+# ---------------------------------------------------------------------
+# Per-model performance overrides
+# (scientific hyperparameters stay in config.yaml unchanged)
+# ---------------------------------------------------------------------
+models:
+  lightgbm:
+    # CPU build. 256 cores >> any GPU LightGBM build's parallelism.
+    n_jobs: 192                   # leave 64 cores for the OS / Polars
+    device_type: cpu
+
+  unet:
+    # Per-GPU batch size — A6000 has 48 GB vs the M4's 128 GB unified.
+    # Cut per-device batch in half, double grad-accum to keep effective
+    # batch the same as the M4 run (32).
+    batch_size: 4                 # per-GPU
+    grad_accum_steps: 8           # 4 * 2 GPUs * 8 = 64 effective. Drop
+                                  # to 4 if you need exact parity with
+                                  # the M4 effective batch of 32.
+    precision: bf16
+    tile_size: 256
+
+  diffusion:
+    # Replaces the M4 MLX runtime with the new CUDA path.
+    runtime: pytorch_cuda         # was: mlx | pytorch_mps
+    n_ensemble: 16                # split 8/8 across the two A6000s
+    training:
+      batch_size: 2               # per-GPU
+      grad_accum_steps: 16        # 2 * 2 * 16 = 64 effective
+      n_sampling_steps: 32
+      lr: 2.0e-4
+      weight_decay: 1.0e-2
+      n_epochs: 100
+      tile_size: 256
+    inference:
+      shard_ensemble_across_ddp: true
+
+  csdi_gap_filler:
+    # The station gap-filler. On the M4 this ran in MLX. On the server
+    # it runs in PyTorch DDP just like the U-Net.
+    runtime: pytorch_cuda
+    batch_size: 32                # per-GPU; CSDI is tiny vs the U-Net
+    grad_accum_steps: 1
+    n_epochs: 200
+    precision: bf16
+
+# ---------------------------------------------------------------------
+# Removed: hardware.coreml_export
+# ---------------------------------------------------------------------
+# The Mac deployment-mode path exported the U-Net to CoreML. On the
+# server we instead build a TensorRT engine. Toggle with:
+#     hardware.tensorrt_export = true
+# Engine builds run on rank 0 only, after training completes.
+
+# ---------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------
+logging:
+  log_dir: /data/outputs/logs
+  # On 2-GPU runs rank 1 logs to a separate file so traces don't interleave
+  per_rank_files: true
+  level: INFO
+  # Optional W&B. Off by default — most KY Mesonet runs are private.
+  wandb:
+    enabled: false
+    project: mesonet-interp
+    entity: wku

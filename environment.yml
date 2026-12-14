@@ -1,0 +1,159 @@
+# =====================================================================
+# Conda environment for Kentucky Mesonet Spatial Interpolation Pipeline
+# Target hardware: Apple MacBook Pro M4 Max, 128 GB unified memory
+# GPU backend: Metal Performance Shaders (MPS) via PyTorch + MLX
+# =====================================================================
+#
+# Create with:   conda env create -f environment.yml
+# Activate with: conda activate mesonet-interp
+# Update with:   conda env update -f environment.yml --prune
+#
+# Notes:
+#   * Use the Miniforge3 (osx-arm64) installer so all packages are native
+#     arm64. Do NOT use the x86_64 Anaconda installer under Rosetta — it
+#     disables MPS and roughly halves performance.
+#   * The PyTorch nightly is preferred on M4 because Metal kernels for
+#     scaled-dot-product attention, FlashAttention, and bfloat16 mat-mul
+#     were upstreamed late in the 2.4/2.5 cycle.
+#   * MLX is installed via pip — Apple does not publish a conda channel.
+# ---------------------------------------------------------------------
+
+name: mesonet-interp
+channels:
+  - conda-forge
+  - nodefaults                 # avoid the "defaults" channel — license + speed
+
+dependencies:
+  # --- Core interpreter -----------------------------------------------
+  - python=3.11                # 3.12 still has wheel gaps for cartopy/rasterio
+  - pip
+  - mamba                      # faster solver if you need to add packages later
+
+  # --- Scientific stack -----------------------------------------------
+  - numpy>=1.26
+  - scipy>=1.13
+  - pandas>=2.2
+  - polars>=1.0                # used for large station CSV concatenation
+  - pyarrow>=16.0              # Parquet IO for processed tables
+  - numba>=0.60                # JIT for custom kernels (kriging weights, etc.)
+
+  # --- Geospatial / raster / vector -----------------------------------
+  - gdal>=3.9
+  - rasterio>=1.3
+  - rioxarray>=0.17
+  - xarray>=2024.6
+  - zarr>=2.18                 # chunked array store for the analysis cubes
+  - dask>=2024.7               # parallel/out-of-core array ops
+  - dask-jobqueue              # optional, for cluster scaling
+  - distributed>=2024.7
+  - netcdf4>=1.7
+  - h5py>=3.11
+  - h5netcdf>=1.3
+  - cfgrib>=0.9.12             # for HRRR GRIB2 files
+  - eccodes>=2.36
+  - pyresample>=1.29           # swath -> grid for GOES, MODIS, VIIRS
+  - pyproj>=3.6
+  - shapely>=2.0
+  - geopandas>=1.0
+  - fiona>=1.10
+  - rtree>=1.3
+  - cartopy>=0.23
+  - contextily>=1.6            # basemaps for QC plots
+  - regionmask>=0.12
+  - xesmf>=0.8                 # conservative remapping for HRRR/IMERG
+  - esmpy>=8.6                 # backend for xesmf
+
+  # --- Satellite / sensor product readers -----------------------------
+  - satpy>=0.51                # GOES-16/19 ABI, VIIRS, MODIS L1B
+  - pyspectral>=0.13
+  - pyorbital>=1.8
+  - sentinelhub                # Sentinel-2 L2A retrieval
+  - stackstac>=0.5             # STAC -> xarray for Sentinel-2 / Landsat
+  - pystac-client>=0.8
+  - planetary-computer         # easy STAC access for MODIS, NLCD, etc.
+
+  # --- Tabular machine learning ---------------------------------------
+  - scikit-learn>=1.5
+  - lightgbm>=4.5              # built with OpenMP for M-series
+  - xgboost>=2.1               # has native arm64 + Metal stub
+  - catboost>=1.2
+  - optuna>=3.6                # hyperparameter optimisation
+  - shap>=0.46                 # feature attribution
+
+  # --- Deep learning (Metal / MPS path) -------------------------------
+  # PyTorch stable is fine for most code paths; the nightly is faster
+  # for transformer blocks on M4. We pin the stable here and let the
+  # user upgrade if desired (see README).
+  - pytorch>=2.4
+  - torchvision>=0.19
+  - torchaudio>=2.4
+  - lightning>=2.3             # PyTorch Lightning, for clean training loops
+  - torchmetrics>=1.4
+  - einops>=0.8
+  - timm>=1.0                  # vision backbones
+
+  # --- Diffusion / generative -----------------------------------------
+  - diffusers>=0.30
+  - accelerate>=0.33
+  - safetensors>=0.4
+
+  # --- Experiment tracking / config -----------------------------------
+  - hydra-core>=1.3
+  - omegaconf>=2.3
+  - mlflow>=2.15
+  - tensorboard>=2.17
+  - rich>=13.7
+  - tqdm>=4.66
+  - typer>=0.12
+
+  # --- Plotting / EDA -------------------------------------------------
+  - matplotlib>=3.9
+  - seaborn>=0.13
+  - holoviews>=1.19
+  - hvplot>=0.10
+  - panel>=1.4
+  - bokeh>=3.4
+  - jupyterlab>=4.2
+  - ipywidgets>=8.1
+
+  # --- Code quality ---------------------------------------------------
+  - black>=24.4
+  - ruff>=0.5
+  - mypy>=1.10
+  - pytest>=8.3
+  - pytest-cov>=5.0
+  - pre-commit>=3.7
+
+  # --- pip-only packages ----------------------------------------------
+  - pip:
+      # Apple's array framework for Apple Silicon. Compiles directly to
+      # Metal; used for the diffusion backbone and any transformer block
+      # where MLX is faster than PyTorch-MPS.
+      - mlx>=0.19
+      - mlx-data>=0.0.2
+
+      # Implicit neural representation backbone (used for the continuous
+      # field decoder in the PINN variant).
+      - siren-pytorch>=0.1.7
+
+      # Neural Operators / Fourier methods — useful for the wind field.
+      - neuraloperator>=0.3.0
+
+      # Specialised geo / met packages without conda recipes
+      - metpy>=1.6
+      - herbie-data>=2024.5     # painless HRRR + MRMS pulls from AWS / GCS
+      - goes2go>=2024.5         # GOES-16/19 ABI downloader / cache
+      - pydap>=3.5              # OPeNDAP access for some NASA endpoints
+      - earthaccess>=0.10       # NASA Earthdata auth + DAAC search
+      - pystac>=1.10
+      - dem-stitcher>=2.5       # SRTM 1-arcsec tile retrieval and mosaic
+      - elevation>=1.1          # backup SRTM puller
+
+      # Wandb is optional — leave installed for users who want it
+      - wandb>=0.17
+
+      # Misc
+      - kerchunk>=0.2           # virtual zarr over remote NetCDF/GRIB
+      - fsspec>=2024.6
+      - s3fs>=2024.6
+      - gcsfs>=2024.6
