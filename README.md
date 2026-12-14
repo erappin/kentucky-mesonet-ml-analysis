@@ -1,3 +1,58 @@
+# Kentucky Mesonet machine-learning analysis
+
+This repository holds the code behind two companion manuscripts submitted to the *Journal of Applied Meteorology and Climatology*:
+
+- **Part A.** Rappin, E., J. Brotzge, and N.-F. Tzeng: Near-real-time gridded Kentucky Mesonet analysis using a stacked machine-learning ensemble under drifting High-Resolution Rapid Refresh bias.
+- **Part B.** Rappin, E.: Calibrated uncertainty and long-gap imputation for near-real-time gridded analysis of Kentucky Mesonet observations using diffusion and flow-matching models.
+
+Part A grids nine surface variables hourly on a 500 m grid with a stacked ensemble of a gradient-boosted tree and a conditional attention U-Net, blended by a ridge meta-learner. Part B adds calibrated predictive distributions from diffusion and flow-matching models, fills station outages by their length, and tests a GOES ABI shortwave proxy as a predictor for solar radiation.
+
+## What is not included
+
+- **Kentucky Mesonet observations.** These are available from the Kentucky Mesonet (https://www.kymesonet.org) on request and with its permission, so they are not redistributed here.
+- **HRRR and GOES data.** Both are public through the NOAA Open Data Dissemination Program on Amazon Web Services. `scripts/fetch_hrrr.py` and `scripts/fetch_goes_abi.py` download them.
+- **Trained model weights and run outputs.** These are large and are kept out of the repository.
+
+## Layout
+
+| Folder | Contents |
+|---|---|
+| `src/` | The Python package: features, training, inference, evaluation metrics, and the gap-filling code in `src/imputation/` |
+| `scripts/` | Data download, training, evaluation, and figure scripts, plus the shell launchers used on the server |
+| `config/` | Configuration files and paths |
+| `docs/` | Notes on storage and migration |
+
+The versions in `src/` and `scripts/` are the ones used for the papers. Some scripts also have copies at the top level from earlier stages of the work.
+
+Useful starting points:
+
+- Data: `scripts/fetch_hrrr.py`, `scripts/fetch_goes_abi.py`, `scripts/build_station_cache.py`
+- Part A stack: `scripts/lightgbm_interp.py`, `scripts/train_unet_ddp.py`, `scripts/ridge_stacker.py`, `scripts/evaluate_leave_station_out.py`
+- Part B distributions: `scripts/train_diffusion_ddp.py`, `scripts/train_flow_matching_ddp.py`, `scripts/eval_distributions.py`
+- Part B gap filling: `scripts/train_csdi.py`, `scripts/fill_gaps_csdi.py`, `scripts/run_fill_gaps.sh`
+- Part B satellite proxy: `scripts/ingest_goes_v2.py`, `scripts/build_solar_proxy.py`, `scripts/goes_scaling.py`
+
+## Environment
+
+The work ran on Linux with two 48 GB NVIDIA GPUs. To recreate the conda environment:
+
+```
+conda env create -f environment_linux.yml
+conda activate mesonet-interp
+```
+
+## Citation
+
+If you use this code, please cite the papers above and this software release (see `CITATION.cff`, or the DOI on the Zenodo record).
+
+## License
+
+MIT. See `LICENSE`.
+
+
+
+
+
 # Kentucky Mesonet Surface Interpolation
 
 A spatial-interpolation pipeline that turns the 80+ Kentucky Mesonet station
