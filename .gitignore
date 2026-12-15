@@ -34,3 +34,7 @@ models/
 Stage/
 mesonet_macos/
 record
+
+# code folders that share a name with the data folders
+!src/data/
+!src/models/
