@@ -7,7 +7,7 @@ authors:
     given-names: Eric
     affiliation: "Western Kentucky University"
     # orcid: "https://orcid.org/0000-0002-8966-7076"
-version: "1.0.1"
+version: "1.0.2"
 date-released: "2026-12-14"
 license: MIT
 repository-code: "https://github.com/erappin/kentucky-mesonet-ml-analysis"
