@@ -61,8 +61,11 @@ def draw(hrs, q, station, year, n_total, unit, utc, levels=LEVELS):
                          "axes.linewidth": 0.8, "axes.spines.top": False,
                          "axes.spines.right": False, "xtick.direction": "out",
                          "ytick.direction": "out", "pdf.fonttype": 42})
-    fig, ax = plt.subplots(figsize=(3.15, 2.75))
-    ax.axhline(0, color=ZERO, lw=2.0, zorder=1, label="zero error")
+    fig, ax = plt.subplots(figsize=(3.15, 2.9))
+    # light nested fills help the eye find each pair of lines; the lines carry the identity
+    for (lab, *_), a in zip(levels[1:], (0.10, 0.10, 0.12)):
+        ax.fill_between(hrs, q[lab][:, 0], q[lab][:, 1], color=INK, alpha=a, lw=0, zorder=0)
+    ax.axhline(0, color=ZERO, lw=1.5, zorder=1, label="zero error")
     for lab, _, _, ls, lw in levels:
         lo, hi = q[lab][:, 0], q[lab][:, 1]
         ax.plot(hrs, hi, color=INK, ls=ls, lw=lw, zorder=2, label=f"{lab} of errors")
@@ -70,7 +73,7 @@ def draw(hrs, q, station, year, n_total, unit, utc, levels=LEVELS):
     ax.set_xlim(-0.5, 23.5)
     ax.set_xticks(range(0, 24, 3))
     ax.set_xlabel("Hour of day (UTC)" if utc else "Hour of day (LST, UTC − 6 h)")
-    ax.set_ylabel(f"Analysis minus observation ({unit})")
+    ax.set_ylabel(f"Analysis minus\nobservation ({unit})")
     ax.set_title(f"{station}, withheld, {year} (n = {n_total:,} h)", loc="left", fontsize=7.5)
     ax.margins(y=0.04)
     h, l = ax.get_legend_handles_labels()
