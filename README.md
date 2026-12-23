@@ -2,8 +2,10 @@
 
 This repository holds the code behind two companion manuscripts submitted to the *Journal of Applied Meteorology and Climatology*:
 
-- **Part A.** Rappin, E., J. Brotzge, and N.-F. Tzeng: Near-real-time gridded Kentucky Mesonet analysis using a stacked machine-learning ensemble under drifting High-Resolution Rapid Refresh bias.
-- **Part B.** Rappin, E.: Calibrated uncertainty and long-gap imputation for near-real-time gridded analysis of Kentucky Mesonet observations using diffusion and flow-matching models.
+- **Part A.** Rappin, E., J. Brotzge, and N.-F. Tzeng: Combining Kentucky Mesonet Observations
+and HRRR Fields for Hourly Surface Analyses. 
+- **Part B.** Rappin, E.: Estimating Uncertainty in Hourly Kentucky Mesonet Analyses
+and Reconstructing Missing Station Observations.
 
 Part A grids nine surface variables hourly on a 500 m grid with a stacked ensemble of a gradient-boosted tree and a conditional attention U-Net, blended by a ridge meta-learner. Part B adds calibrated predictive distributions from diffusion and flow-matching models, fills station outages by their length, and tests a GOES ABI shortwave proxy as a predictor for solar radiation.
 
